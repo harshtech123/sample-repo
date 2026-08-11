@@ -1,0 +1,279 @@
+artifacts = ["/app/src", "/app/bin/kv_engine"]
+
+[task]
+name = "dedo-ai/lockfree-kv-contention"
+description = "Diagnose and repair cache-line contention and a missing memory-ordering edge in a lock-free C++20 key/value engine."
+
+[metadata]
+category = "Software Engineering"                    
+subcategory = "Scripting and Automation"                  
+# --- Fixed for this dataset — LEAVE AS-IS ---
+model_tested = "Opus-4.8"           
+agent_tested = "Terminus-2"        # difficulty-benchmarking agent 
+
+task_objective = ["debug", "fix", "optimize"]
+artifact_type = ["codebase", "binary_executable_or_library"]
+expert_time_estimate_hours = 6
+difficulty_explanation = """
+The agent is handed a ~1,700-line C++20 lock-free storage engine (bounded MPMC
+staging ring, tagged Treiber slab pool, sharded open-addressing index, WAL
+writeback path, per-worker expiry compaction, Zipfian workload driver) and a bug
+report that describes only symptoms: tail latency and CAS retries that scale
+badly with thread count, and intermittent checksum failures QA sees on aarch64
+build hosts that never reproduce on x86-64. Nothing points at a file.
+
+Two independent defects are planted. Neither is the textbook presentation of its
+class, and the first is deliberately built so that the obvious repair is not the
+whole repair.
+
+The first is microarchitectural. The tree's documented convention is that shared
+mutable state gets its own cache line, and almost every declaration honours it —
+ring cells, slab nodes, table slots, per-thread metrics and both slab-stack heads
+are all cache-line aligned. Two pairs violate it, and they are not equally
+visible. `kv::RingBuffer` aligns `head_` and lets `tail_` follow eight bytes
+behind, which a careful reader of that header will spot. The second is invisible
+in any single file: `kv::Engine` aligns its record-sequence counter `seq_` and
+then declares the `WalWriter` sub-object immediately after it, and `WalWriter`'s
+`sealed_` counter carries no alignment of its own, so it lands eight bytes into
+the line `seq_` just claimed. Writers bump `seq_` on every write and reapers bump
+`sealed_` on every writeback, so the engine's two hottest counters ping-pong a
+line between the worker and reaper threads. Read `ring_buffer.hpp`,
+`wal_writer.hpp` and `kv_engine.hpp` one at a time and each looks conventional;
+the collision exists only in the composed object. Seeing it requires enumerating
+the shared counters and measuring real offsets, which is what the acceptance
+criterion asks for and what a false-sharing audit actually consists of. And
+because false sharing has no functional signature, an agent that repairs the
+visible pair gets a clean sanitizer run, green self tests and a healthy stress
+run — nothing it checks afterwards reveals the step it skipped. This is the class
+of defect `perf c2c` exists to find, and PMU counters are usually unavailable
+inside cloud containers, so hardware profiling is not an option either.
+
+The second is a memory-model defect, also not the textbook form. Nothing in the
+slab pool is `memory_order_relaxed` where ordering is needed, so grepping for
+relaxed finds only the places relaxed is correct. Three of the four stack
+operations are right: both pops use an acquire load and an acquire CAS, and
+`release()` hands a node back with `acq_rel`. `publish()` is the outlier — its
+CAS carries `memory_order_acquire` on success, the wrong half of `acq_rel`, one
+token from its correct neighbour. A drainer seals a writeback record into a node
+and publishes it; with no release on that CAS nothing the drainer wrote is
+ordered before the reaper's read of it. x86-64's TSO store ordering masks the
+result completely: the CRC check the engine already performs will never fire on
+the test machine no matter how long the workload runs, which is why the bug
+report says aarch64. Diagnosis requires either reasoning directly in the C++
+abstract memory model or reaching for a race detector, whose vector-clock
+analysis is hardware-independent.
+
+A decoy sits on top of both. The per-worker expiry scanner allocates and sorts a
+fresh vector of formatted key strings on every pass, accounts for roughly two
+thirds of all CPU time, and folds its result into a pool-wide reclamation
+counter, so it dominates any flat profile and contributes to the CAS-retry total
+the bug report names. It is thread-private, correctly isolated and correct;
+optimising it raises throughput and changes nothing about either defect.
+
+The expertise required is that of a systems or database-internals engineer:
+cache coherence and false sharing, object layout and composition, the C++11
+memory model and release/acquire publication protocols, lock-free stack and queue
+protocols, sanitizer tooling, and the judgement to distinguish a hot function
+from a bottleneck. All source is purpose-written for this task; the structures
+follow the standard published designs (Vyukov-style bounded MPMC queue, tagged
+Treiber stack) that production engines such as RocksDB and Dragonfly use, and the
+workload driver uses a standard YCSB Zipfian generator. Engineers doing exactly
+this work — tracking cross-core contention and weak-memory publication bugs in
+storage engines that cannot be reproduced on the developer's own machine — are a
+routine part of database and low-latency infrastructure teams.
+"""
+solution_explanation = """
+Start by separating the noise from the defects. `/app/bin/kv_engine
+--mode=stress` reports `scan_passes`/`scan_candidates` alongside the latency and
+CAS counters, and `--scan-interval=0` turns the expiry scanner off: throughput
+roughly triples while `p99_ns`, `p999_ns` and the queue's retry rate stay in the
+same regime. That rules the scanner out as the cause of either symptom.
+
+Defect 1 — false sharing, in two places, one of which is not visible in any
+single file. `/app/README.md` states the tree's layout convention: shared mutable
+state is isolated to its own cache line. Audit it properly — enumerate every
+counter more than one thread mutates and measure where it actually lands, with
+`offsetof`, a few `printf`s of real addresses, `pahole`, or gdb. Reading
+declarations is not enough and is exactly what the defect is built to survive.
+The enumeration is: the ring's `head_`/`tail_`, the slab pool's
+`free_top_`/`pending_top_`, the record sequence counter `Engine::seq_`, the WAL's
+`sealed_`, and the pool-wide `reclaimed_bytes_`. Measured, two pairs collide.
+`kv::RingBuffer` aligns `head_` but not `tail_`, so the second cursor sits eight
+bytes into the first one's line. And `kv::Engine` aligns `seq_` and then embeds
+`WalWriter` immediately after it, whose unaligned `sealed_` lands in the same
+line — the engine's write path and its reaper path sharing one line, with nothing
+in `wal_writer.hpp` or `kv_engine.hpp` that reads as wrong.
+`alignas(kv::kCacheLineBytes)` on `tail_` and on `WalWriter::sealed_` repairs
+those two; aligning the `wal_` member in `kv_engine.hpp` instead of the field is
+equivalent, since what is graded is where the counters land, not how they got
+there.
+
+That is not the whole repair, and stopping there is the second trap. `alignas`
+controls where a field begins, not what shares the rest of its line, and two
+counters are already aligned but not isolated: `pending_top_` is followed by the
+pool's `nodes_` pointer and `reclaimed_bytes_` by the engine's `cfg_`, both read
+constantly on the hot path. Aligning those counters is a no-op. They need the
+remainder of their line kept empty — trailing padding
+(`char pad[kCacheLineBytes - sizeof(std::atomic<std::uint64_t>)]`), reordering so
+nothing hot follows them, or a full-line wrapper struct.
+
+Defect 2 — a publishing CAS that acquires instead of releasing. Follow a slab
+node's ownership path through `eviction_freelist.cpp`: a worker fills
+`node.payload` and calls `publish()`; a reaper `consume()`s it and reads the
+payload; the reaper `release()`s it and another worker `acquire()`s it. Three of
+those four are ordered correctly — both pops take an acquire load and an acquire
+CAS, and `release()` uses `acq_rel`. `publish()` uses `memory_order_acquire` on
+its successful CAS, which orders nothing the publisher wrote before it, so no
+edge pairs the drainer's `seal_record` with the reaper's read and the two race.
+The repair is one token: `memory_order_release` (or `acq_rel`, or `seq_cst`) on
+that CAS. A race detector finds it in seconds (build with
+`-DKV_SANITIZE=thread`; on hosts with high mmap randomisation the sanitizer
+runtime often fails to start and the exec simply has to be repeated, which
+`/app/README.md` says outright), but grepping for `relaxed` does not, because the
+wrong ordering is not relaxed.
+
+Confirm with `/app/bin/kv_selftest`, a sanitizer build reporting no races, and a
+stress run reporting `crc_errors: 0`, then rebuild `/app/bin/kv_engine`.
+`solution/solve.py` applies exactly these five edits, rebuilds, and re-runs the
+checks.
+"""
+verification_explanation = """
+The verifier never trusts anything the agent built. It compiles every
+`/app/src/*.cpp` out of tree with its own flags, together with drivers that live
+in `tests/harness/` and are only mounted at verify time, so a doctored
+CMakeLists.txt, a stale binary or a tampered build directory cannot affect the
+outcome. Each test maps to one acceptance bullet in `instruction.md`.
+
+1. `test_engine_sources_rebuild_cleanly` — all four verifier artifacts (release
+   driver, sanitizer driver, layout probe, invariant suite) must compile from
+   `/app/src`. This is what enforces the stated source-compatibility rule.
+
+2. `test_concurrency_invariants_hold` — runs a 25-case suite covering FIFO order,
+   the capacity bound, exactly-once MPMC delivery of 100,000 values, exclusive
+   slab-node ownership under four threads (an ownership flag is exchanged on
+   every acquire and any double ownership is counted), full recovery of the node
+   pool, serial read-back, and a concurrent 240,000-operation run that must
+   evict, reach a reaper for every eviction, seal every writeback into the WAL,
+   and return every node. Three cases feed the WAL an intact record, a record
+   whose payload was altered without updating its checksum, and one whose header
+   was altered the same way, which is what holds the agent to the instruction's
+   requirement that the integrity checks keep rejecting what they reject now.
+   Two further cases cover consequences of stated requirements that a careless
+   repair would break: FIFO order is re-checked across 200 wraps of the bounded
+   ring (the instruction requires FIFO delivery, and the ring's index wraps), and
+   `RecordPayload`'s size, checksum span and field offsets are pinned (the
+   instruction requires the record format to stay unchanged, so a repair that
+   pads the record to dodge false sharing is rejected rather than silently
+   changing the on-disk contract). These are conservation identities, not timings, so
+   they hold under any interleaving. They also stop the degenerate "repairs":
+   making `publish`/`consume` no-ops or dropping records silences the race but
+   breaks eviction accounting.
+
+3. `test_no_data_races_under_thread_sanitizer` — the memory-model oracle. The
+   same 100,000-operation workload built with `-fsanitize=thread` must produce
+   zero `WARNING: ThreadSanitizer` reports. TSan tracks happens-before in the
+   abstract machine, so its verdict does not depend on x86-64 store ordering:
+   the unrepaired tree is flagged on every run and a repaired tree is clean on
+   every run;
+   because the missing release is on every publish rather than on some contended
+   corner, every writeback the reaper takes is a racing handoff and detection
+   does not depend on hitting a rare interleaving: measured over runs that got
+   past sanitizer start-up, the split was 25/25 flagged and 25/25 clean, so the
+   threshold of zero reports is exact, not a tolerance. `halt_on_error=1` keeps a failing run short.
+
+   Two mechanics matter here. First, on hosts with high mmap randomisation the
+   sanitizer runtime frequently fails to start — it either prints "unexpected
+   memory mapping" or dies on a signal before reaching main, on roughly 85% of
+   execs on the development host — so the runner retries the exec until one gets
+   past start-up, and only accepts a run that reported a race or printed the
+   driver's summary. That is a per-exec dice roll about address-space layout,
+   never a verdict on the code, and the same note is in `/app/README.md` so the
+   agent is not misled by it either. Second, GCC's ThreadSanitizer does not model
+   standalone `std::atomic_thread_fence`: a fence-based repair, though sound
+   under the C++ memory model, is reported as a race. The compiler says so
+   directly (`warning: 'atomic_thread_fence' is not supported with
+   '-fsanitize=thread'`), and `instruction.md` names the limitation rather than
+   letting a sound approach fail silently.
+
+4. `test_no_payload_corruption_in_concurrent_workload` — the uninstrumented build
+   of the same workload must report `crc_errors: 0` while actually evicting
+   (`evictions > 0`) and losing nothing (`writebacks == evictions`). CRC-64 over
+   the record plus a re-derivation of the value bytes in the WAL is what makes
+   corruption observable at all.
+
+5. `test_hot_counters_are_cache_line_isolated` — a probe compiled against the
+   candidate's headers constructs a live `kv::RingBuffer`, `kv::EvictionFreelist`
+   and `kv::Engine` and measures the real byte distance between every pair of
+   counters that different threads mutate: the ring's cursors, the pool's two
+   stack heads, and the three engine-level counters (`seq_`, the WAL's `sealed_`
+   and `reclaimed_bytes_`), and between each counter and the hot read-mostly
+   field that follows it inside its line (`pending_top_`/`nodes_`,
+   `reclaimed_bytes_`/`cfg_`). Every pair must be in a different 64-byte block
+   and at least 64 bytes apart. Measuring live objects rather than declarations
+   is the point twice over: the `seq_`/`sealed_` collision exists only once
+   `Engine` composes `WalWriter` next to `seq_`, and the trailing-occupancy
+   collisions are invisible to any check that looks at whether a field carries
+   `alignas`, because both of those fields do. 64 is not a tuned tolerance: it is the
+   cache line size the engine itself defines as `kv::kCacheLineBytes`, and any
+   separation of at least one line makes co-location impossible regardless of
+   where the object is allocated. Measuring addresses rather than parsing source
+   accepts every standard form of the repair — `alignas` on the members,
+   explicit padding between them, or per-cursor over-aligned wrapper structs —
+   and rejects a cosmetic edit that does not change the layout.
+
+6. `test_workload_takes_no_blocking_locks` — an `LD_PRELOAD` shim interposes
+   `pthread_mutex_lock`/`trylock`/`timedlock`, `pthread_cond_wait`/`timedwait`,
+   `pthread_rwlock_rdlock`/`wrlock` and `pthread_spin_lock` and writes the call
+   count at exit. This rejects the shortcut of wrapping the queue or the pool in
+   a mutex, which would satisfy the race and corruption checks while destroying
+   the property the engine exists for. Both the unrepaired and repaired trees
+   measure exactly 0 calls, including under the allocation-heavy scanner, since
+   glibc's internal allocator locks are not routed through the interposable
+   symbols; the allowance of 32 exists only so that incidental runtime locking
+   in another environment cannot fail an honest solution, and it is four orders
+   of magnitude below the hundreds of thousands of calls a mutex-guarded data
+   path would make.
+
+7. `test_rebuilt_engine_binary_runs_the_workload` — `/app/bin/kv_engine` must
+   exist, run a two-second stress pass to completion, and emit a JSON metrics
+   object with `ops > 0` and `crc_errors == 0`, which is the deliverable the
+   instruction names.
+
+No test grades throughput, latency or CAS-retry counts. Those are the reported
+symptoms and are useful to the agent, but wall-clock measurements on a shared
+container vary by more than the effect being measured, so gating on them would
+be nondeterministic. The layout probe verifies the same repair deterministically
+instead.
+
+The suite was calibrated against the trees solvers actually produce, taken from
+recorded attempts rather than imagined. Accepted (reward 1): the five-edit
+repair, with `release`, `acq_rel` or `seq_cst` on the publishing CAS, and with
+`alignas`, explicit padding or member reordering for each isolation fix —
+what is graded is where the counters land, not the technique. Rejected
+(reward 0): the unrepaired tree; the layout repair alone (races); a tree that
+repairs the visible `head_`/`tail_` pair and the ordering defect but leaves the
+composed `seq_`/`sealed_` collision; and — the two taken verbatim from attempts
+that previously scored 1.0 — trees that fix `head_`/`tail_`, the composed
+`seq_`/`sealed_` collision (by aligning either the field or the embedding
+member) and the publishing CAS, but leave `pending_top_` and `reclaimed_bytes_`
+sharing their lines with `nodes_` and `cfg_`. Those two fail on the layout probe
+alone, with all six other tests green. Oracle and no-op runs were each repeated
+and gave the same reward every time; the whole suite takes about 25 seconds.
+"""
+
+[verifier]
+timeout_sec = 900.0
+# Canonical TB2: the verifier runs in the environment image (no separate tests/Dockerfile).
+# Harbor overlays tests/ at verify time; leave environment_mode unset for this shared model.
+
+[agent]
+timeout_sec = 1800.0               # profile, diagnose both defects, repair, rebuild, verify under TSan
+
+[environment]
+build_timeout_sec = 1200.0         # apt + toolchain install, then a full CMake build
+cpus = 4                           # the defects are cross-core; the workload needs real parallelism
+memory_mb = 4096                   # ThreadSanitizer shadow memory
+storage_mb = 10240
+gpus = 0
+allow_internet = true              # open internet is available to the agent
+mcp_servers = []                   # optional MCP servers to expose to the agent

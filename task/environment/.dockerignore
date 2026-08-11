@@ -1,0 +1,4 @@
+# The build context is this directory; only data/ is meant to reach the image.
+**/.git/
+data/engine/bin/
+data/engine/build/
